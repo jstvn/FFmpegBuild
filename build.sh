@@ -7,6 +7,7 @@
 #   ./build.sh          # Build all platforms as dynamic frameworks (the shipped shape)
 #   ./build.sh static   # Build static variant (not App Store friendly for closed-source apps)
 #   ./build.sh package  # Repackage frameworks from existing build products
+#   ./build.sh macos    # Rebuild only what Lorca changes, for macOS only (see build_lorca_macos)
 #   ./build.sh clean    # Remove all build artifacts
 #   ./build.sh --without-dtsx-heights   # Leave out patches/dca-xll-x-heights.patch (see README)
 #
@@ -47,6 +48,7 @@ for ARG in "$@"; do
     case "${ARG}" in
         clean)   MODE="clean" ;;
         package) MODE="package" ;;
+        macos)   MODE="macos" ;;
         static)  LINKAGE="static" ;;
         dynamic) LINKAGE="dynamic" ;;
         --without-dtsx-heights) DTSX_HEIGHTS="left out (--without-dtsx-heights)" ;;
@@ -599,6 +601,8 @@ COMMON_FLAGS=(
     --enable-decoder=vp9 --enable-decoder=av1 --enable-decoder=libdav1d
     --enable-decoder=mpeg2video --enable-decoder=mpeg4 --enable-decoder=vc1
     --enable-decoder=qtrle
+    # Lorca: H.266 / VVC. VideoToolbox has no decoder for it (26.5 SDKs), so this is the only way to play it.
+    --enable-decoder=vvc
     # Legacy Microsoft video, the MPEG-4-family tail that pre-2005 AVI rips and
     # WMV-era remuxes still carry (FFmpegBuild#3). All are native libavcodec
     # decoders under FFmpeg's LGPL-2.1-or-later terms: no external library, no GPL
@@ -719,6 +723,8 @@ COMMON_FLAGS=(
     --enable-parser=mpegaudio --enable-parser=mpeg4video
     --enable-parser=mpegvideo --enable-parser=opus --enable-parser=vorbis
     --enable-parser=vp8 --enable-parser=vp9 --enable-parser=av1
+    # Lorca: without it, MPEG-TS marks no VVC keyframes, so a seek finds no packet to start from.
+    --enable-parser=vvc
     # rmdec requests timestamp parsing for RealVideo. Without rv34, B pictures
     # can carry the following reference picture's time plus 1-3 ms. Matroska
     # RV30/RV40 goes through it too (PARSE_HEADERS still takes parser->pts);
@@ -787,6 +793,9 @@ COMMON_FLAGS=(
     --enable-encoder=aac --enable-encoder=alac
 )
 
+# Set by build_lorca_macos.
+EXTRA_FLAGS=()
+
 build_one() {
     local KEY="$1" SDK="$2" ARCH="$3" TARGET="$4" MIN_VER="$5"
 
@@ -818,6 +827,9 @@ build_one() {
 
     local ASM_FLAGS=(--enable-neon)
     [[ "${ARCH}" == "x86_64" ]] && ASM_FLAGS=(--disable-asm --disable-neon)
+    # Lorca: Intel Macs are real targets, not simulators. In plain C, a Core i7-9750H needs 1.4 times the cycles
+    # for 1080p VVC, 2.2 times for MPEG-2 and 2.8 times for VP9. Needs nasm.
+    [[ "${KEY}" == "macos-x86_64" ]] && ASM_FLAGS=(--enable-x86asm --disable-neon)
 
     # Metal shader cross-compilation for yadif_videotoolbox. The compiled
     # metallib is embedded into libavfilter and loaded at runtime with
@@ -850,6 +862,7 @@ build_one() {
         "${METAL_FLAGS[@]}" \
         "${CONFIGURE_LINK_FLAGS[@]}" \
         "${COMMON_FLAGS[@]}" \
+        "${EXTRA_FLAGS[@]}" \
         2>&1 | tail -5
 
     make -j$(sysctl -n hw.ncpu) 2>&1 | tail -3
@@ -1313,6 +1326,52 @@ if [[ "${MODE}" == "clean" ]]; then
     echo "✓ Clean"
     exit 0
 fi
+
+# Lorca plays on macOS only and changes only FFmpeg, so this builds FFmpeg's libraries for the two macOS slices.
+#
+# dav1d, zimg, libzvbi and libavfilter stay the binaries of the upstream release: nothing in them changes, and
+# building them would take meson, autotools and the Metal toolchain on top of nasm. FFmpeg links against the shipped
+# dav1d and libzvbi. libavfilter only uses public and avpriv_ symbols of the others, which are the same version.
+build_lorca_macos() {
+    command -v nasm >/dev/null || { echo "ERROR: nasm is missing (brew install nasm)"; exit 1; }
+    local KEY ARCH LIB FW FRAMEWORK INCLUDE PC
+    for KEY in macos-arm64 macos-x86_64; do
+        ARCH="${KEY#macos-}"
+        for LIB in dav1d zvbi; do
+            FW="AetherLib${LIB}"
+            FRAMEWORK="${OUTPUT_DIR}/${FW}.xcframework/macos-arm64_x86_64/${FW}.framework"
+            local THIN="${BUILD_DIR}/${LIB}-thin/${KEY}"
+            rm -rf "${THIN}"
+            INCLUDE="${THIN}/include"
+            [[ "${LIB}" == "dav1d" ]] && INCLUDE="${THIN}/include/dav1d"
+            mkdir -p "${INCLUDE}" "${THIN}/lib/pkgconfig"
+            cp "${FRAMEWORK}/Headers/"*.h "${INCLUDE}/"
+            # The install name inside is the framework's, so whatever links to this copy finds the framework.
+            lipo "${FRAMEWORK}/${FW}" -thin "${ARCH}" -output "${THIN}/lib/lib${LIB}.dylib"
+        done
+        PC="${BUILD_DIR}/dav1d-thin/${KEY}"
+        printf 'Name: dav1d\nDescription: AV1 decoder\nVersion: %s\nLibs: -L%s/lib -ldav1d\nCflags: -I%s/include\n' \
+            "${DAV1D_VERSION}" "${PC}" "${PC}" > "${PC}/lib/pkgconfig/dav1d.pc"
+        PC="${BUILD_DIR}/zvbi-thin/${KEY}"
+        printf 'Name: zvbi-0.2\nDescription: VBI decoder\nVersion: %s\nLibs: -L%s/lib -lzvbi\nCflags: -I%s/include\n' \
+            "${ZVBI_VERSION#v}" "${PC}" "${PC}" > "${PC}/lib/pkgconfig/zvbi-0.2.pc"
+    done
+
+    EXTRA_FLAGS=(--disable-avfilter --disable-filters --disable-libzimg --disable-metal)
+    build_one macos-arm64  macosx arm64  arm64-apple-macos14.0  14.0
+    build_one macos-x86_64 macosx x86_64 x86_64-apple-macos14.0 14.0
+
+    local XCF
+    for LIB in avcodec avformat avutil swresample swscale; do
+        FW="AetherLib${LIB}"
+        make_framework "lib${LIB}" "${FW}" macos macos-arm64 macos-x86_64
+        XCF="${OUTPUT_DIR}/${FW}.xcframework"
+        rm -rf "${XCF}"
+        xcodebuild -create-xcframework -framework "${BUILD_DIR}/frameworks/macos/${FW}.framework" \
+            -debug-symbols "${BUILD_DIR}/dsyms/macos/${FW}.framework.dSYM" -output "${XCF}" 2>&1 | tail -1
+        echo "  ✓ ${FW}.xcframework"
+    done
+}
 
 # `package` mode skips fetch + compile and only re-runs the
 # framework + xcframework packaging steps using whatever's already
@@ -1863,6 +1922,12 @@ patch_ffmpeg_vc1_loop_filter
 patch_ffmpeg_ac3dsp_aarch64_lgpl
 patch_ffmpeg_crc_aarch64_lgpl
 ffmpeg_patch_stamp > "${FFMPEG_PATCH_STAMP}"
+
+if [[ "${MODE}" == "macos" ]]; then
+    build_lorca_macos
+    exit 0
+fi
+
 fetch_dav1d
 fetch_zimg
 fetch_zvbi
